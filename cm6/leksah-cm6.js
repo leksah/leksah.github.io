@@ -28935,20 +28935,8 @@
         const cache = search2._lineCache && search2._lineCache.value;
         if (cache && typeof cache._destroyLinesCache === "function") cache._destroyLinesCache();
       };
-      let last2 = null, timer = 0;
-      const refind = () => {
-        timer = 0;
-        if (!last2 || term.buffer.active.type !== "alternate") return;
-        search2.findNext(last2.text, { ...last2.opts, incremental: true }, { noScroll: true });
-      };
-      term.onWriteParsed(() => {
-        dropLineCache();
-        if (last2 && !timer && term.buffer.active.type === "alternate") timer = setTimeout(refind, 80);
-      });
-      const find2 = (forward, text, opts) => {
-        last2 = text ? { text, opts } : null;
-        return forward ? search2.findNext(text, opts) : search2.findPrevious(text, opts);
-      };
+      term.onWriteParsed(dropLineCache);
+      const find2 = (forward, text, opts) => forward ? search2.findNext(text, opts) : search2.findPrevious(text, opts);
       if (el) el._leksahTermSearch = { term, search: search2, find: find2 };
     } catch (e) {
     }
@@ -28965,6 +28953,135 @@
         activeMatchColorOverviewRuler: "#FFC800"
       }
     };
+  }
+  var CC_GAP = 150;
+  var CC_WAIT = 75;
+  var CC_TRIES = 8;
+  var ccRule = /^─{20,}/;
+  function ccScreenState(term) {
+    const b = term.buffer.active;
+    if (b.type !== "alternate") return null;
+    const rows = [];
+    for (let y = Math.max(0, term.rows - 12); y < term.rows; y++) {
+      const l = b.getLine(b.baseY + y);
+      rows.push(l ? l.translateToString(true).trim() : "");
+    }
+    let bar = null, transcript = false, prompt = false;
+    rows.forEach((t2, i2) => {
+      if (t2.startsWith("\u2315") && t2.endsWith("esc to cancel"))
+        bar = t2.slice(1).replace(/\s{2,}\S.*$/, "").trim();
+      else if (t2.startsWith("Showing detailed transcript")) transcript = true;
+      else if (t2.startsWith("\u276F") && i2 > 0 && ccRule.test(rows[i2 - 1]) && rows.slice(i2 + 1, i2 + 8).some((r) => ccRule.test(r))) prompt = true;
+    });
+    if (bar !== null) return { mode: "typing", query: bar === "Search transcript\u2026" ? "" : bar };
+    if (transcript) return { mode: "transcript" };
+    if (prompt) return { mode: "prompt" };
+    return null;
+  }
+  var ccChars = (t2) => Array.from(t2);
+  var ccNorm = (t2) => t2.replace(/\s+/g, " ").trim();
+  function ccState(ts) {
+    if (ts.cc && ts.cc.busy) return ts.cc;
+    const st = ccScreenState(ts.term);
+    if (st && st.mode === "typing" && ts.ccTyped !== void 0) {
+      const shown = st.query.replace(/…$/, "");
+      if (ccNorm(ts.ccTyped) === ccNorm(st.query) || st.query.endsWith("\u2026") && ccNorm(ts.ccTyped).startsWith(ccNorm(shown))) st.query = ts.ccTyped;
+    }
+    ts.cc = st ? { ...st, busy: false, queue: ts.cc && ts.cc.queue } : null;
+    return ts.cc;
+  }
+  function ccType(ts, steps, next) {
+    const cc = ts.cc;
+    cc.busy = true;
+    Object.assign(cc, next);
+    const run = async () => {
+      for (const [key, mode] of steps) {
+        let ok = false;
+        for (let t2 = 0; t2 < CC_TRIES && !ok; t2++) {
+          const st = ccScreenState(ts.term);
+          ok = !!st && st.mode === mode;
+          if (!ok) await new Promise((r) => setTimeout(r, CC_WAIT));
+        }
+        if (!ok) return false;
+        ts.term.input(key, true);
+        await new Promise((r) => setTimeout(r, CC_GAP));
+      }
+      return true;
+    };
+    const q = (cc.queue || Promise.resolve(true)).then((okSoFar) => okSoFar ? run() : false).catch(() => false);
+    cc.queue = q;
+    q.then((ok) => {
+      if (cc.queue !== q) return;
+      cc.busy = false;
+      cc.queue = null;
+      if (!ok) ts.cc = null;
+    });
+  }
+  function ccRetype(from, to) {
+    const f = ccChars(from), t2 = ccChars(to);
+    let i2 = 0;
+    while (i2 < f.length && i2 < t2.length && f[i2] === t2[i2]) i2++;
+    return "\x7F".repeat(f.length - i2) + t2.slice(i2).join("");
+  }
+  var ccOpened = null;
+  function ccNoteOpened(ts, what) {
+    if (!ccOpened || ccOpened.ts !== ts) ccOpened = { ts, what };
+  }
+  function ccFindSet(ts, text) {
+    const cc = ccState(ts);
+    if (!cc) return false;
+    if (text === ts.ccText) return true;
+    ts.ccText = text;
+    if (cc.mode === "typing") {
+      const k = ccRetype(cc.query, text);
+      if (k) {
+        ts.ccTyped = text;
+        ccType(ts, [[k, "typing"]], { mode: "typing", query: text });
+      }
+    } else if (text) {
+      ts.ccTyped = text;
+      if (cc.mode === "prompt") {
+        ccNoteOpened(ts, "transcript");
+        ccType(ts, [["", "prompt"], ["/", "transcript"], [text, "typing"]], { mode: "typing", query: text });
+      } else {
+        ccNoteOpened(ts, "bar");
+        ccType(ts, [["/", "transcript"], [text, "typing"]], { mode: "typing", query: text });
+      }
+    }
+    return true;
+  }
+  function ccFindStep(ts, forward, text) {
+    const cc = ccState(ts);
+    if (!cc) return false;
+    const back = forward ? [] : [["N", "transcript"]];
+    if (cc.mode === "typing") {
+      ccType(ts, [["\r", "typing"], ...back], { mode: "transcript" });
+    } else if (cc.mode === "transcript") {
+      ccType(ts, [[forward ? "n" : "N", "transcript"]], { mode: "transcript" });
+    } else if (text) {
+      ts.ccText = ts.ccTyped = text;
+      ccNoteOpened(ts, "transcript");
+      ccType(
+        ts,
+        [["", "prompt"], ["/", "transcript"], [text, "typing"], ["\r", "typing"], ...back],
+        { mode: "transcript" }
+      );
+    }
+    return true;
+  }
+  function ccFindClose() {
+    const o = ccOpened;
+    ccOpened = null;
+    if (!o) return;
+    const ts = o.ts;
+    ts.ccTyped = void 0;
+    const cc = ccState(ts);
+    if (!cc) return;
+    const steps = [];
+    if (cc.mode === "typing") steps.push(["\x1B", "typing"]);
+    if (o.what === "transcript" && cc.mode !== "prompt") steps.push(["\x1B", "transcript"]);
+    if (steps.length)
+      ccType(ts, steps, { mode: o.what === "transcript" ? "prompt" : "transcript" });
   }
   document.addEventListener("focusin", (e) => onFocusPane(e.target), true);
   document.addEventListener("mousedown", (e) => onFocusPane(e.target), true);
@@ -29186,6 +29303,7 @@
     const v = cmActiveView();
     if (v) cmFindSet(v, searchText, replace2, flags);
     else if (activeTermSearch) {
+      ccFindSet(activeTermSearch, searchText);
     } else domFindSet(searchText, flags);
   }
   function findNext2() {
@@ -29196,8 +29314,10 @@
     }
     const v = cmActiveView();
     if (v) cmStep(v, 1);
-    else if (activeTermSearch) activeTermSearch.find(true, lastFind.searchText, termSearchOptions(lastFind.flags));
-    else domStep(1);
+    else if (activeTermSearch) {
+      if (!ccFindStep(activeTermSearch, true, lastFind.searchText))
+        activeTermSearch.find(true, lastFind.searchText, termSearchOptions(lastFind.flags));
+    } else domStep(1);
   }
   function findPrev() {
     const mv = monacoActiveView();
@@ -29207,8 +29327,13 @@
     }
     const v = cmActiveView();
     if (v) cmStep(v, -1);
-    else if (activeTermSearch) activeTermSearch.find(false, lastFind.searchText, termSearchOptions(lastFind.flags));
-    else domStep(-1);
+    else if (activeTermSearch) {
+      if (!ccFindStep(activeTermSearch, false, lastFind.searchText))
+        activeTermSearch.find(false, lastFind.searchText, termSearchOptions(lastFind.flags));
+    } else domStep(-1);
+  }
+  function findClose() {
+    ccFindClose();
   }
   function replaceNext2() {
     const mv = monacoActiveView();
@@ -29250,6 +29375,7 @@
     findSet,
     findNext: findNext2,
     findPrev,
+    findClose,
     replaceNext: replaceNext2,
     replaceAll: replaceAll2,
     loadTerminalSearch,
