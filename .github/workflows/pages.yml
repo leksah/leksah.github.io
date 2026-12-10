@@ -1,0 +1,104 @@
+# Build leksah.github.io and publish it with GitHub Pages' own actions
+# (Settings -> Pages -> Source must be "GitHub Actions").
+#
+# The homepage and the in-browser demo (/try/) are built from leksah/leksah
+# by its "devx JS demo" workflow, called here with the leksah commit to
+# build.  This repository contributes the files maintained here
+# (metadata-0.16/0.17, favicon.ico, robots.txt, ...); where both have a
+# file, the built one wins, so the older copies of the homepage and demo
+# still committed here are ignored.
+#
+# No secrets: leksah/leksah is public, and deploy-pages authenticates with
+# the run's own OIDC token.  Nothing is committed to either repository.
+#
+# A push to leksah/leksah can't start a workflow here without a token for
+# this repository, so the site follows leksah master nightly (skipped when
+# master hasn't moved since the last deploy), on every push here, and on
+# demand (Actions -> Pages -> Run workflow, optionally with another leksah
+# branch, tag or commit).
+name: Pages
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      leksah-ref:
+        description: leksah/leksah branch, tag or commit to build
+        default: master
+permissions:
+  contents: read
+# One deployment at a time, and never cancel one that has started.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  check:
+    name: which leksah commit
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.ref.outputs.sha }}
+      build: ${{ steps.ref.outputs.build }}
+    steps:
+      - id: ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.leksah-ref || 'master' }}
+        run: |
+          sha=$(gh api "repos/leksah/leksah/commits/$REF" --jq .sha)
+          deployed=$(curl -fsSL https://leksah.github.io/leksah-commit.txt 2>/dev/null || true)
+          echo "leksah $REF is $sha; deployed: ${deployed:-unknown}"
+          build=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$deployed" = "$sha" ]; then
+            echo "::notice::leksah $sha is already deployed."
+            build=false
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  # The workflow's steps come from leksah master; the code it builds is the
+  # commit chosen above.
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    uses: leksah/leksah/.github/workflows/devx-js-demo.yml@master
+    with:
+      leksah-ref: ${{ needs.check.outputs.sha }}
+
+  assemble:
+    name: assemble the Pages artifact
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: repo
+      - uses: actions/download-artifact@v8
+        with:
+          name: leksah-website
+          path: site
+      - name: add this repository's files
+        run: |
+          rsync -a --ignore-existing --exclude .git --exclude .github \
+            --exclude .gitignore --exclude .DS_Store repo/ site/
+          echo "${{ needs.check.outputs.sha }}" > site/leksah-commit.txt
+          du -sh site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    name: deploy
+    needs: assemble
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
